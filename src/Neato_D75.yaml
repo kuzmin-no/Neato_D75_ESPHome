@@ -1,0 +1,281 @@
+esphome:
+  name: neato-d75
+  friendly_name: Neato D75
+  on_boot:
+    then:
+      - delay: 2s
+      - script.execute: check_neato_status
+
+esp8266:
+  board: nodemcuv2
+
+# Disable logging
+logger:
+  baud_rate: 0
+  level: NONE
+
+
+# [Skipped standard api, ota, wifi and captive_portal sections]
+
+
+globals:
+   - id: battery_procent
+     type: int
+     restore_value: no
+     initial_value: '100'
+   - id: charger_mah
+     type: int
+     restore_value: no
+     initial_value: '0'
+   - id: discharge_mah
+     type: int
+     restore_value: no
+     initial_value: '0'
+   - id: external_power
+     type: int
+     restore_value: no
+     initial_value: '0'
+   - id: var_battery_temperature
+     type: int
+     restore_value: no
+     initial_value: '25'
+   - id: var_battery_voltage
+     type: float
+     restore_value: no
+     initial_value: '13.5'
+   - id: check_charger
+     type: bool
+     restore_value: no
+     initial_value: 'false'
+   - id: hibernate_timer
+     type: int
+     restore_value: no
+     initial_value: '0'
+     # 0 - inactive
+     # 1 - run hibernate
+     # 2 - 0.5 minute
+     # ...
+     # 6 - 2.5 minute
+
+uart:
+  tx_pin: GPIO1
+  rx_pin: GPIO3
+  baud_rate: 115200
+  rx_buffer_size: 4096
+  id: neato_uart
+  debug:
+    direction: BOTH
+    dummy_receiver: true
+    after:
+      delimiter: "\n"
+    sequence:
+      - lambda: |-
+          // UARTDebug::log_string(direction, bytes);
+
+          // direction: 1 - send, 0 - receive
+          if (direction == 0) {
+            std::string s( bytes.begin(), bytes.end() );
+            int skipValue;
+
+            if (sscanf(s.c_str(), "FuelPercent,%d\r\n", &id(battery_procent)) == 1) {
+                ESP_LOGD("uart", "battery_procent: %d", id(battery_procent));
+                id(battery_status).publish_state(id(battery_procent));
+            }
+
+            if (sscanf(s.c_str(), "BattTempCAvg,%d\r\n", &id(var_battery_temperature)) == 1) {
+                ESP_LOGD("uart", "var_battery_temperature: %d", id(var_battery_temperature));
+                id(battery_temperature).publish_state(id(var_battery_temperature));
+            }
+
+            if (sscanf(s.c_str(), "VBattV,%f\r\n", &id(var_battery_voltage)) == 1) {
+                ESP_LOGD("uart", "var_battery_voltage: %d", id(var_battery_voltage));
+                id(battery_voltage).publish_state(id(var_battery_voltage));
+            }
+
+            if (sscanf(s.c_str(), "ExtPwrPresent,%d\r\n", &id(external_power)) == 1) {
+                ESP_LOGD("uart", "external_power: %d", id(external_power));
+            } 
+
+            if (sscanf(s.c_str(), "Charger_mAH,%d\r\n", &id(charger_mah)) == 1) {
+                ESP_LOGD("uart", "charger_mah: %d", id(charger_mah));
+                id(battery_charging_current).publish_state(id(charger_mah));
+            } 
+
+            if (sscanf(s.c_str(), "Discharge_mAH,%d\r\n", &id(discharge_mah)) == 1) {
+                ESP_LOGD("uart", "discharge_mah: %d", id(discharge_mah));
+                id(battery_discharge_current).publish_state(id(discharge_mah));
+            } 
+
+            if (s.find("Cleaning Mode") != std::string::npos) {
+                  ESP_LOGD("uart", "neato_status: Cleaning");
+                  id(neato_status).publish_state("Cleaning");
+                  id(hibernate_timer) = 0;
+            }
+
+            if (s.find("Clean Stop") != std::string::npos) {
+                ESP_LOGD("uart", "neato_status: Idle");
+                id(neato_status).publish_state("Idle");
+                if (id(hibernate_timer) == 0) {
+                  id(hibernate_timer) = 6;
+                }
+            }
+
+            // Battery fail workaround
+            if ((s.find("reportPowerFailure BattSwitchedOff") != std::string::npos) ||
+               (s.find("BatteryFailure,1") != std::string::npos)) {
+                ESP_LOGD("uart", "Starting battery fail workaround");
+                id(battery_fail_workaround).execute();
+            }
+
+          }
+
+time:
+  - platform: homeassistant
+    id: homeassistant_time
+    on_time:
+      # Every 30 seconds
+      - seconds: /30
+        then:
+          - lambda: |-
+              if (id(hibernate_timer) > 0) {
+                if ((id(hibernate_timer) == 1) && (id(external_power) == 1)) {
+                    id(neato_hibernate).execute();
+                }
+                id(hibernate_timer)--;
+              }
+          - script.execute: check_neato_status
+
+script:
+  - id: neato_set_time
+    then:
+      - logger.log: "SetTime"
+      - uart.write: !lambda
+          char buf[24];
+          sprintf(buf, id(homeassistant_time).now().strftime("SetTime %w %H %M %S\r\n").c_str());
+          std::string s = buf;
+          return std::vector<unsigned char>(s.begin(), s.end());
+  - id: neato_restart
+    then:
+      - logger.log: "Restart"
+      - uart.write: "testmode on\r\n"
+      - delay: 1s
+      - uart.write: "setsystemmode PowerCycleCDC\r\n"
+  - id: neato_hibernate
+    then:
+        - logger.log: "Hibernate"
+        - uart.write: "testmode on\r\n"
+        - delay: 1s
+        - uart.write: "setsystemmode Hibernate\r\n"
+        - delay: 1s
+        - uart.write: "testmode off\r\n"
+  - id: cancel_hibernate_timer
+    then:
+        - lambda: 'id(hibernate_timer) = 0;'
+  - id: battery_fail_workaround
+    then:
+        - uart.write: "SetFuelGauge 100\r\n"
+        - delay: 1s
+        - script.execute: neato_restart
+  - id: check_neato_status
+    then:
+      - uart.write: "\r\nGetCharger\r\n"
+      - delay: 1s
+      - lambda: |-
+          if (id(external_power) == 1) {
+              if (id(charger_mah) > 300) {
+                ESP_LOGD("uart", "neato_status: Charging");
+                id(neato_status).publish_state("Charging");
+              } else {
+                ESP_LOGD("uart", "neato_status: Docked");
+                id(neato_status).publish_state("Docked");
+                if (id(hibernate_timer) == 0) {
+                  id(hibernate_timer) = 6;
+                }
+              }
+          }
+
+sensor:
+  - platform: template
+    name: "Battery"
+    id: battery_status
+    unit_of_measurement: "%"
+    lambda: return id(battery_procent);
+    icon: "mdi:battery"
+  - platform: template
+    name: "Charging current"
+    id: battery_charging_current
+    unit_of_measurement: "mAh"
+    lambda: return id(charger_mah);
+    icon: "mdi:battery-charging-medium"
+  - platform: template
+    name: "Discharge current"
+    id: battery_discharge_current
+    unit_of_measurement: "mAh"
+    lambda: return id(discharge_mah);
+    icon: "mdi:battery-arrow-down"
+  - platform: template
+    name: "Battery Temperature"
+    id: battery_temperature
+    unit_of_measurement: "°C"
+    lambda: return id(var_battery_temperature);
+    icon: "mdi:battery-heart"
+  - platform: template
+    name: "Battery voltage"
+    id: battery_voltage
+    unit_of_measurement: "V"
+    lambda: return id(var_battery_voltage);
+    icon: "mdi:battery-positive"
+
+text_sensor:
+  - platform: template
+    name: "Status"
+    id: neato_status
+
+button:
+  - platform: template
+    name: Set Time
+    id: set_time_button
+    icon: "mdi:clock-time-eight"
+    on_press:
+      if:
+        condition:
+          time.has_time:
+        then:
+          - script.execute: neato_set_time
+  - platform: template
+    name: Clean House
+    id: clean_button
+    icon: "mdi:robot-vacuum-variant"
+    on_press:
+      then:
+        - script.execute: cancel_hibernate_timer
+        - logger.log: "Clean House"
+        - uart.write: "Clean House\r\n"
+        - lambda: id(neato_status).publish_state("Cleaning");
+  - platform: template
+    name: Clean Stop
+    id: stop_button
+    icon: "mdi:robot-vacuum-variant-off"
+    on_press:
+      then:
+        - logger.log: "Clean Stop"
+        - uart.write: "Clean Stop\r\n"
+        - lambda: id(neato_status).publish_state("Idle");
+  - platform: template
+    name: Clean Spot
+    id: spot_clean_button
+    icon: "mdi:spotlight"
+    on_press:
+      then:
+        - script.execute: cancel_hibernate_timer
+        - logger.log: "Clean Spot"
+        - uart.write: "Clean Spot\r\n"
+        - lambda: id(neato_status).publish_state("Cleaning");
+  - platform: template
+    name: Locate
+    id: locate_button
+    icon: "mdi:map-marker-radius"
+    on_press:
+      then:
+        - logger.log: "Locate"
+        - uart.write: "PlaySound 3\r\n"
